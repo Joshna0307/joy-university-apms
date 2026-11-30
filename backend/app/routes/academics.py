@@ -1,5 +1,5 @@
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, jsonify, request
@@ -359,17 +359,34 @@ def update_ptm(meeting_id):
     row = db.session.get(PTMMeeting, meeting_id)
     if not faculty or not row or row.faculty_id != faculty.id:
         return jsonify({"error": "Meeting not found"}), 404
+
     data = request.get_json(silent=True) or {}
     status = data.get("status")
     if status not in ("Scheduled", "Completed", "Cancelled"):
         return jsonify({"error": "Status must be Scheduled, Completed or Cancelled"}), 400
+
     if status == "Scheduled":
+        if row.status not in ("Requested", "Scheduled"):
+            return jsonify({"error": "Only requested or scheduled meetings can be scheduled"}), 409
         try:
-            row.scheduled_at = datetime.fromisoformat(str(data.get("scheduled_at") or "").replace("Z", "+00:00")).replace(tzinfo=None)
+            parsed = datetime.fromisoformat(str(data.get("scheduled_at") or "").replace("Z", "+00:00"))
+            parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
         except ValueError:
             return jsonify({"error": "A valid meeting date and time is required"}), 400
+        if parsed <= datetime.now(timezone.utc):
+            return jsonify({"error": "Meeting time must be in the future"}), 400
+        row.scheduled_at = parsed.replace(tzinfo=None)
+    elif status == "Completed":
+        if row.status != "Scheduled":
+            return jsonify({"error": "Only scheduled meetings can be completed"}), 409
+    elif status == "Cancelled":
+        if row.status not in ("Requested", "Scheduled"):
+            return jsonify({"error": "This meeting can no longer be cancelled"}), 409
+
     if "meeting_minutes" in data:
-        row.meeting_minutes = str(data.get("meeting_minutes") or "").strip()[:10000]
+        if not isinstance(data.get("meeting_minutes"), str):
+            return jsonify({"error": "Meeting minutes must be text"}), 400
+        row.meeting_minutes = data["meeting_minutes"].strip()[:10000]
     row.status = status
     db.session.commit()
     return jsonify({"message": "PTM updated", "status": row.status})
