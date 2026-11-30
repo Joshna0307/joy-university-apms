@@ -9,7 +9,7 @@ import pytest
 from app import create_app, db
 from datetime import datetime, timedelta, timezone
 
-from app.models import Assignment, AssignmentSubmission, Course, Department, Enrollment, Faculty, Semester, Student, User
+from app.models import Assignment, AssignmentSubmission, Course, Department, Enrollment, Faculty, FacultyFeedback, Semester, Student, User
 
 
 @pytest.fixture()
@@ -456,3 +456,62 @@ def test_ptm_request_schedule_complete_cancel_and_permissions(client, app):
     final_list = client.get("/api/academics/ptm").get_json()["meetings"]
     assert next(item for item in final_list if item["id"] == meeting_id)["meeting_minutes"] == "Discussed progress and next steps."
     assert next(item for item in final_list if item["id"] == cancelled_id)["status"] == "Cancelled"
+
+
+def test_anonymous_feedback_preserves_privacy_and_validates_enrollment(client, app):
+    with app.app_context():
+        faculty_user = make_user("Feedback Faculty", "faculty-feedback@joyuniversity.edu.in", "faculty")
+        faculty = Faculty(user_id=faculty_user.id, employee_number="FAC-FB-001")
+        other_faculty_user = make_user("Other Faculty", "other-feedback@joyuniversity.edu.in", "faculty")
+        other_faculty = Faculty(user_id=other_faculty_user.id, employee_number="FAC-FB-002")
+        student_user = make_user("Feedback Student", "student-feedback@joyuniversity.edu.in", "student")
+        student = Student(user_id=student_user.id, register_number="JU-FB-001")
+        course = Course(code="FB101", title="Feedback Course", credits=3)
+        semester = Semester(name="Semester 1", academic_year="2026-2027", number=1)
+        db.session.add_all([faculty, other_faculty, student, course, semester])
+        db.session.flush()
+        db.session.add(Enrollment(
+            student_id=student.id, course_id=course.id,
+            semester_id=semester.id, faculty_id=faculty.id,
+        ))
+        faculty_id, other_faculty_id = faculty.id, other_faculty.id
+        db.session.commit()
+
+    assert client.post("/api/auth/login", json={
+        "email": "student-feedback@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    payload = {
+        "faculty_id": faculty_id,
+        "teaching_clarity": 5,
+        "punctuality_coverage": 4,
+        "doubt_resolution": 5,
+        "practical_guidance": 4,
+        "course_materials": 5,
+        "comments": "Helpful feedback",
+        "is_anonymous": True,
+    }
+    submitted = client.post("/api/academics/feedback", json=payload)
+    assert submitted.status_code == 201
+    with app.app_context():
+        row = FacultyFeedback.query.first()
+        assert row is not None and row.is_anonymous is True
+        assert row.student_id is None
+        assert row.comments == "Helpful feedback"
+
+    unassigned = client.post("/api/academics/feedback", json={
+        **payload, "faculty_id": other_faculty_id,
+    })
+    assert unassigned.status_code == 403
+    invalid_rating = client.post("/api/academics/feedback", json={
+        **payload, "teaching_clarity": 6,
+    })
+    assert invalid_rating.status_code == 400
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "faculty-feedback@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    denied = client.post("/api/academics/feedback", json=payload)
+    assert denied.status_code == 403
