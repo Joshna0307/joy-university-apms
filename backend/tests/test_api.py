@@ -7,7 +7,7 @@ os.environ["FLASK_ENV"] = "testing"
 import pytest
 
 from app import create_app, db
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from app.models import Assignment, AssignmentSubmission, Course, Department, Enrollment, Faculty, Semester, Student, User
 
@@ -350,3 +350,109 @@ def test_faculty_can_grade_assignment_submissions_and_students_cannot(client, ap
         json={"score": 90},
     )
     assert denied.status_code == 403
+
+
+def test_ptm_request_schedule_complete_cancel_and_permissions(client, app):
+    with app.app_context():
+        faculty_one_user = make_user("Faculty One", "faculty-ptm-one@joyuniversity.edu.in", "faculty")
+        faculty_one = Faculty(user_id=faculty_one_user.id, employee_number="FAC-PTM-001")
+        faculty_two_user = make_user("Faculty Two", "faculty-ptm-two@joyuniversity.edu.in", "faculty")
+        faculty_two = Faculty(user_id=faculty_two_user.id, employee_number="FAC-PTM-002")
+        student_user = make_user("Student PTM", "student-ptm@joyuniversity.edu.in", "student")
+        student = Student(user_id=student_user.id, register_number="JU-PTM-001")
+        course = Course(code="PTM101", title="PTM Course", credits=3)
+        semester = Semester(name="Semester 1", academic_year="2026-2027", number=1)
+        db.session.add_all([faculty_one, faculty_two, student, course, semester])
+        db.session.flush()
+        db.session.add(Enrollment(
+            student_id=student.id, course_id=course.id,
+            semester_id=semester.id, faculty_id=faculty_one.id,
+        ))
+        faculty_one_id, faculty_two_id = faculty_one.id, faculty_two.id
+        student_id = student.id
+        db.session.commit()
+
+    assert client.post("/api/auth/login", json={
+        "email": "student-ptm@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    requested = client.post("/api/academics/ptm", json={
+        "faculty_id": faculty_one_id, "mode": "virtual",
+    })
+    assert requested.status_code == 201
+    meeting_id = requested.get_json()["meeting_id"]
+
+    unassigned = client.post("/api/academics/ptm", json={
+        "faculty_id": faculty_two_id, "mode": "in_person",
+    })
+    assert unassigned.status_code == 403
+    invalid_mode = client.post("/api/academics/ptm", json={
+        "faculty_id": faculty_one_id, "mode": "invalid",
+    })
+    assert invalid_mode.status_code == 400
+    student_update = client.patch(f"/api/academics/ptm/{meeting_id}", json={"status": "Scheduled"})
+    assert student_update.status_code == 403
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "faculty-ptm-two@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    assert client.get("/api/academics/ptm").get_json()["meetings"] == []
+    assert client.patch(f"/api/academics/ptm/{meeting_id}", json={"status": "Scheduled"}).status_code == 404
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "faculty-ptm-one@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    listed = client.get("/api/academics/ptm")
+    assert listed.status_code == 200
+    assert listed.get_json()["meetings"][0]["id"] == meeting_id
+
+    premature = client.patch(f"/api/academics/ptm/{meeting_id}", json={
+        "status": "Completed", "meeting_minutes": "Not yet held",
+    })
+    assert premature.status_code == 409
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    assert client.patch(f"/api/academics/ptm/{meeting_id}", json={
+        "status": "Scheduled", "scheduled_at": past,
+    }).status_code == 400
+
+    future = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    scheduled = client.patch(f"/api/academics/ptm/{meeting_id}", json={
+        "status": "Scheduled", "scheduled_at": future,
+    })
+    assert scheduled.status_code == 200
+    assert scheduled.get_json()["status"] == "Scheduled"
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "student-ptm@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    visible = client.get("/api/academics/ptm").get_json()["meetings"]
+    assert next(item for item in visible if item["id"] == meeting_id)["status"] == "Scheduled"
+    second_request = client.post("/api/academics/ptm", json={
+        "faculty_id": faculty_one_id, "mode": "in_person",
+    })
+    assert second_request.status_code == 201
+    cancelled_id = second_request.get_json()["meeting_id"]
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "faculty-ptm-one@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    completed = client.patch(f"/api/academics/ptm/{meeting_id}", json={
+        "status": "Completed", "meeting_minutes": "Discussed progress and next steps.",
+    })
+    assert completed.status_code == 200
+    assert client.patch(f"/api/academics/ptm/{meeting_id}", json={
+        "status": "Cancelled",
+    }).status_code == 409
+    cancelled = client.patch(f"/api/academics/ptm/{cancelled_id}", json={"status": "Cancelled"})
+    assert cancelled.status_code == 200
+    final_list = client.get("/api/academics/ptm").get_json()["meetings"]
+    assert next(item for item in final_list if item["id"] == meeting_id)["meeting_minutes"] == "Discussed progress and next steps."
+    assert next(item for item in final_list if item["id"] == cancelled_id)["status"] == "Cancelled"
