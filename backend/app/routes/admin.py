@@ -567,7 +567,12 @@ def create_remediation():
         return jsonify({"error": "Student not found"}), 404
     if course_id and not db.session.get(Course, course_id):
         return jsonify({"error": "Course not found"}), 404
-    row = Remediation(student_id=student_id, course_id=course_id, reason=reason, notes=str(data.get("notes") or "").strip())
+    active_plan = Remediation.query.filter_by(student_id=student_id, course_id=course_id).filter(
+        Remediation.status.in_(("Open", "In Progress"))
+    ).first()
+    if active_plan:
+        return jsonify({"error": "An active remediation plan already exists for this student and course"}), 409
+    row = Remediation(student_id=student_id, course_id=course_id, reason=reason, notes=str(data.get("notes") or "").strip()[:10000])
     db.session.add(row)
     db.session.commit()
     return jsonify({"remediation_id": row.id, "message": "Remediation plan created"}), 201
