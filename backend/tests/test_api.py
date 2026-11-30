@@ -9,7 +9,7 @@ import pytest
 from app import create_app, db
 from datetime import datetime, timedelta, timezone
 
-from app.models import Assignment, AssignmentSubmission, Assessment, Course, Department, Enrollment, Faculty, FacultyFeedback, Mark, Semester, Student, TranscriptVerification, User
+from app.models import Assignment, AssignmentSubmission, Assessment, AttendanceRecord, AttendanceSession, Course, Department, Enrollment, Faculty, FacultyFeedback, Mark, Remediation, Semester, Student, TranscriptVerification, User
 
 
 @pytest.fixture()
@@ -571,3 +571,85 @@ def test_transcript_generation_estimates_and_public_verification(client, app):
         db.session.commit()
     revoked = client.get(verification_path)
     assert revoked.status_code == 404
+
+
+def test_early_warning_detection_and_remediation_lifecycle(client, app):
+    with app.app_context():
+        admin_user = make_user("Early Warning Admin", "admin-warning@joyuniversity.edu.in", "admin")
+        faculty_user = make_user("Warning Faculty", "faculty-warning@joyuniversity.edu.in", "faculty")
+        faculty = Faculty(user_id=faculty_user.id, employee_number="FAC-WARN-001")
+        student_user = make_user("At Risk Student", "student-warning@joyuniversity.edu.in", "student")
+        student = Student(user_id=student_user.id, register_number="JU-WARN-001")
+        course = Course(code="WARN101", title="Warning Course", credits=3)
+        semester = Semester(name="Semester 1", academic_year="2026-2027", number=1)
+        db.session.add_all([faculty, student, course, semester])
+        db.session.flush()
+        db.session.add(Enrollment(
+            student_id=student.id, course_id=course.id,
+            semester_id=semester.id, faculty_id=faculty.id,
+        ))
+        sessions = []
+        for index in range(4):
+            session = AttendanceSession(
+                course_id=course.id, faculty_id=faculty.id,
+                token_hash=f"warning-session-{index}",
+                expires_at=datetime.utcnow() + timedelta(days=1),
+            )
+            db.session.add(session)
+            sessions.append(session)
+        assessment = Assessment(
+            course_id=course.id, semester_id=semester.id,
+            title="Low-score test", assessment_type="internal", max_marks=100,
+        )
+        db.session.add(assessment)
+        db.session.flush()
+        db.session.add(AttendanceRecord(session_id=sessions[0].id, student_id=student.id))
+        db.session.add(Mark(assessment_id=assessment.id, student_id=student.id, score=40))
+        student_id, course_id = student.id, course.id
+        db.session.commit()
+
+    assert client.post("/api/auth/login", json={
+        "email": "admin-warning@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    warning_response = client.get("/api/admin/early-warnings")
+    assert warning_response.status_code == 200
+    warning = warning_response.get_json()["warnings"][0]
+    assert warning["attendance_percentage"] == 25.0
+    assert warning["academic_percentage"] == 40.0
+    assert len(warning["reasons"]) == 2
+
+    created = client.post("/api/admin/remediations", json={
+        "student_id": student_id, "course_id": course_id,
+        "reason": "Attendance below threshold and assessment score low",
+        "notes": "Schedule a support meeting",
+    })
+    assert created.status_code == 201
+    plan_id = created.get_json()["remediation_id"]
+    duplicate = client.post("/api/admin/remediations", json={
+        "student_id": student_id, "course_id": course_id,
+        "reason": "Duplicate active plan",
+    })
+    assert duplicate.status_code == 409
+
+    updated = client.patch(f"/api/admin/remediations/{plan_id}", json={
+        "status": "In Progress", "notes": "Meeting scheduled",
+    })
+    assert updated.status_code == 200
+    listed = client.get("/api/admin/remediations").get_json()["remediations"]
+    assert listed[0]["status"] == "In Progress"
+    assert listed[0]["notes"] == "Meeting scheduled"
+    assert client.patch(f"/api/admin/remediations/{plan_id}", json={"status": "Completed"}).status_code == 200
+    allowed_after_completion = client.post("/api/admin/remediations", json={
+        "student_id": student_id, "course_id": course_id,
+        "reason": "Follow-up plan",
+    })
+    assert allowed_after_completion.status_code == 201
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "student-warning@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    denied = client.get("/api/admin/early-warnings")
+    assert denied.status_code == 403
