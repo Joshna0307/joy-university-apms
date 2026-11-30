@@ -9,7 +9,7 @@ import pytest
 from app import create_app, db
 from datetime import datetime, timedelta, timezone
 
-from app.models import Assignment, AssignmentSubmission, Course, Department, Enrollment, Faculty, FacultyFeedback, Semester, Student, User
+from app.models import Assignment, AssignmentSubmission, Assessment, Course, Department, Enrollment, Faculty, FacultyFeedback, Mark, Semester, Student, TranscriptVerification, User
 
 
 @pytest.fixture()
@@ -515,3 +515,59 @@ def test_anonymous_feedback_preserves_privacy_and_validates_enrollment(client, a
     }).status_code == 200
     denied = client.post("/api/academics/feedback", json=payload)
     assert denied.status_code == 403
+
+
+def test_transcript_generation_estimates_and_public_verification(client, app):
+    with app.app_context():
+        admin_user = make_user("Transcript Admin", "admin-transcript@joyuniversity.edu.in", "admin")
+        student_one_user = make_user("Transcript Student", "student-transcript@joyuniversity.edu.in", "student")
+        student_one = Student(user_id=student_one_user.id, register_number="JU-TR-001", batch="2026", semester=1)
+        student_two_user = make_user("Other Student", "other-transcript@joyuniversity.edu.in", "student")
+        student_two = Student(user_id=student_two_user.id, register_number="JU-TR-002")
+        course = Course(code="TR101", title="Transcript Course", credits=3)
+        semester = Semester(name="Semester 1", academic_year="2026-2027", number=1)
+        db.session.add_all([student_one, student_two, course, semester])
+        db.session.flush()
+        db.session.add(Enrollment(student_id=student_one.id, course_id=course.id, semester_id=semester.id))
+        assessment = Assessment(course_id=course.id, semester_id=semester.id, title="Internal", assessment_type="internal", max_marks=100)
+        db.session.add(assessment)
+        db.session.flush()
+        db.session.add(Mark(assessment_id=assessment.id, student_id=student_one.id, score=80))
+        student_one_id, student_two_id = student_one.id, student_two.id
+        db.session.commit()
+
+    assert client.post("/api/auth/login", json={
+        "email": "student-transcript@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    own = client.get(f"/api/academics/transcript?student_id={student_two_id}")
+    assert own.status_code == 200
+    payload = own.get_json()
+    assert payload["student"]["register_number"] == "JU-TR-001"
+    assert payload["courses"][0]["earned_marks"] == 80.0
+    assert payload["courses"][0]["percentage"] == 80.0
+    assert payload["cgpa_estimate"] == 8.0
+    verification_path = payload["verification_path"]
+    verification_code = payload["verification_code"]
+    verified = client.get(verification_path)
+    assert verified.status_code == 200
+    assert verified.get_json()["valid"] is True
+    invalid = client.get("/api/academics/transcript/verify/not-a-valid-code")
+    assert invalid.status_code == 404
+
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={
+        "email": "admin-transcript@joyuniversity.edu.in",
+        "password": "TestPassword123!",
+    }).status_code == 200
+    other = client.get(f"/api/academics/transcript?student_id={student_two_id}")
+    assert other.status_code == 200
+    assert other.get_json()["student"]["register_number"] == "JU-TR-002"
+    assert other.get_json()["cgpa_estimate"] is None
+
+    with app.app_context():
+        issued = TranscriptVerification.query.filter_by(verification_code=verification_code).first()
+        issued.revoked = True
+        db.session.commit()
+    revoked = client.get(verification_path)
+    assert revoked.status_code == 404
