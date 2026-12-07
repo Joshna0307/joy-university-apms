@@ -13,7 +13,8 @@ login_manager = LoginManager()
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
-    if os.getenv("FLASK_ENV") == "production":
+    is_production = os.getenv("FLASK_ENV") == "production"
+    if is_production:
         missing = [key for key in ("DATABASE_URL", "SECRET_KEY", "FRONTEND_ORIGIN") if not os.getenv(key)]
         if missing:
             raise RuntimeError("Missing required production environment variables: " + ", ".join(missing))
@@ -24,8 +25,7 @@ def create_app():
         for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").split(",")
         if origin.strip()
     ]
-    # Allow the current Vercel preview URL as well as the production frontend.
-    allowed_origins.append("https://joy-university-apms-pp4nh6pq1-joshnavi007-3793.vercel.app")
+    # Production origins must be explicitly configured by the deployment owner.
     CORS(app, supports_credentials=True, origins=allowed_origins)
 
     from app import models  # noqa: F401 - register all SQLAlchemy models
@@ -50,14 +50,9 @@ def create_app():
             return jsonify({"status": "error", "database": "unavailable"}), 503
         return jsonify({"status": "ok", "database": "connected", "service": "joy-university-apms-api"})
 
-    with app.app_context():
-        try:
+    # Local/test convenience only. Production schema changes must be applied
+    # through an explicitly reviewed migration before the application is started.
+    if not is_production:
+        with app.app_context():
             db.create_all()
-        except Exception as exc:
-            # Multiple serverless instances can initialize at the same time.
-            # Ignore only PostgreSQL's duplicate-table race; surface other failures.
-            db.session.rollback()
-            original = getattr(exc, "orig", None)
-            if getattr(original, "sqlstate", None) != "42P07":
-                raise
     return app
