@@ -4,7 +4,7 @@ A role-based academic portal foundation for Joy University, built with React, Fl
 
 ## Technology
 - Frontend: React 18, Vite, Tailwind CSS, Lucide React
-- Backend: Python Flask, Flask-Login, Flask-SQLAlchemy
+- Backend: Python Flask, Flask-Login, Flask-SQLAlchemy, Flask-Migrate
 - Database: Neon PostgreSQL for deployment; SQLite for local development
 - Frontend hosting: Vercel
 - Backend hosting: Render or another Python-compatible host
@@ -24,7 +24,7 @@ A role-based academic portal foundation for Joy University, built with React, Fl
 - Student transcript view with estimated CGPA, verification code and print-to-PDF support.
 - Vercel and Render deployment templates plus GitHub Actions frontend-build and backend-syntax checks. The React frontend has a Vercel production build; the Flask API and Neon database are not yet connected.
 
-**Still required before production use:** add and review a versioned schema migration workflow; complete end-to-end testing with synthetic accounts; review audit logging, backups, account password reset, privacy and institutional approval; verify the university's official grading and transcript rules. The transcript CGPA is explicitly an estimate from recorded marks, not an official university result. Assignment submissions currently store a link, not an uploaded file.
+**Still required before production use:** create and review a versioned initial schema migration; complete end-to-end testing with synthetic accounts; review audit logging, backups, account password reset, privacy and institutional approval; verify the university's official grading and transcript rules. The transcript CGPA is explicitly an estimate from recorded marks, not an official university result. Assignment submissions currently store a link, not an uploaded file.
 
 ## Local setup (Windows PowerShell)
 
@@ -32,7 +32,7 @@ A role-based academic portal foundation for Joy University, built with React, Fl
 ```powershell
 cd backend
 py -m venv .venv
-.\.venv\Scripts\Activate.ps1
+.\\.venv\\Scripts\\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
 py run.py
@@ -48,13 +48,34 @@ npm run dev
 ```
 Open the Vite URL shown in the terminal, usually `http://localhost:5173`.
 
+## Database migration workflow
+
+Flask-Migrate is registered with SQLAlchemy model type comparison enabled. It does **not** apply migrations automatically at application startup.
+
+For a new development database, initialize the migration repository once:
+```powershell
+cd backend
+flask --app run db init
+flask --app run db migrate -m "Initial APMS schema"
+```
+
+Review the generated revision in `backend/migrations/versions` before applying it. Test the revision against a disposable, empty database first:
+```powershell
+flask --app run db upgrade
+flask --app run db current
+```
+
+For every later model change, generate a revision with `flask --app run db migrate -m "Describe schema change"`, review the generated operations, test upgrade (and downgrade where safe) on a disposable database, then apply only through an explicitly approved deployment change.
+
+**Existing database warning:** do not run the initial migration blindly against a database that already contains APMS tables. Compare its actual schema with the reviewed initial revision first. A baseline/stamp operation is appropriate only after confirming that every migration-created object already exists with the expected definition. Never use `stamp` to conceal schema differences. Production Neon migrations remain a manual, reviewed operation and require explicit approval.
+
 ## Deployment overview
 
 ### Neon PostgreSQL
 1. Create a Neon project and database.
 2. Copy the pooled connection string from Neon.
 3. Add it to the backend host as `DATABASE_URL`; never put it in the frontend or commit it to GitHub.
-4. **Production startup does not run `db.create_all()`.** This prevents application startup from silently creating or changing production schema. A reviewed, versioned migration process must be added and explicitly run against the intended database before the first production start. No migration command is currently provided by this repository.
+4. **Production startup does not run `db.create_all()`.** Review and test the migration workflow above, then obtain approval before applying migrations to production.
 
 ### Render backend
 1. Create a new **Web Service** from this GitHub repository.
@@ -62,7 +83,7 @@ Open the Vite URL shown in the terminal, usually `http://localhost:5173`.
 3. Build command: `pip install -r requirements.txt`.
 4. Start command: `gunicorn run:app`.
 5. Set environment variables: `DATABASE_URL`, `SECRET_KEY` (a long random secret), `FLASK_ENV=production`, and `FRONTEND_ORIGIN` (the exact Vercel production origin; comma-separated origins are supported when intentionally required).
-6. After a reviewed migration has been applied, deploy and confirm `https://YOUR-BACKEND-URL/api/health` returns healthy.
+6. After an approved migration has been applied, deploy and confirm `https://YOUR-BACKEND-URL/api/health` returns healthy.
 
 ### Vercel frontend
 1. Import this repository into Vercel.
