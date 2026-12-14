@@ -2,12 +2,14 @@ import os
 from flask import Flask, jsonify
 from flask_cors import CORS
 from flask_login import LoginManager
+from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import text
 from config import Config
 
 db = SQLAlchemy()
 login_manager = LoginManager()
+migrate = Migrate()
 
 
 def create_app():
@@ -19,6 +21,7 @@ def create_app():
         if missing:
             raise RuntimeError("Missing required production environment variables: " + ", ".join(missing))
     db.init_app(app)
+    migrate.init_app(app, db, compare_type=True)
     login_manager.init_app(app)
     allowed_origins = [
         origin.strip()
