@@ -653,3 +653,36 @@ def test_early_warning_detection_and_remediation_lifecycle(client, app):
     }).status_code == 200
     denied = client.get("/api/admin/early-warnings")
     assert denied.status_code == 403
+
+def test_production_startup_requires_explicit_environment(monkeypatch):
+    from app import create_app
+
+    for key in ("DATABASE_URL", "SECRET_KEY", "FRONTEND_ORIGIN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("FLASK_ENV", "production")
+
+    with pytest.raises(RuntimeError, match="Missing required production environment variables"):
+        create_app()
+
+
+def test_production_startup_does_not_create_schema(monkeypatch):
+    from app import create_app
+
+    monkeypatch.setenv("FLASK_ENV", "production")
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    monkeypatch.setenv("SECRET_KEY", "production-test-secret")
+    monkeypatch.setenv("FRONTEND_ORIGIN", "https://apms.example.edu")
+
+    create_all_called = False
+
+    def unexpected_create_all(*args, **kwargs):
+        nonlocal create_all_called
+        create_all_called = True
+        raise AssertionError("Production startup must not create database tables")
+
+    monkeypatch.setattr(db, "create_all", unexpected_create_all)
+    application = create_app()
+
+    assert application.config["SESSION_COOKIE_SECURE"] is True
+    assert create_all_called is False
+
