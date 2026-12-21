@@ -16,6 +16,12 @@ def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
     is_production = os.getenv("FLASK_ENV") == "production"
+    # Resolve cookie policy at app-factory time so processes do not inherit
+    # values evaluated during module import.
+    app.config.update(
+        SESSION_COOKIE_SECURE=is_production,
+        SESSION_COOKIE_SAMESITE="None" if is_production else "Lax",
+    )
     if is_production:
         missing = [key for key in ("DATABASE_URL", "SECRET_KEY", "FRONTEND_ORIGIN") if not os.getenv(key)]
         if missing:
